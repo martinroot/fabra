@@ -1,5 +1,5 @@
 from __future__ import annotations
-import os, json, uuid, base64, urllib.request, urllib.error
+import os, json, uuid, base64, hmac, hashlib, urllib.request, urllib.error
 from decimal import Decimal
 from pathlib import Path
 import pymysql
@@ -154,6 +154,8 @@ def launch_board()->list[dict]:
     return out
 
 def create_payment(order_number:str,amount_rub:float,return_url:str,metadata:dict|None=None,description:str='')->dict:
+    if os.getenv('JOBLOCK_PAYMENT_PROVIDER','').strip().lower() in ('openpay','dv'):
+        return create_openpay_payment(order_number,amount_rub,return_url,metadata,description)
     shop=os.getenv('YOOKASSA_SHOP_ID','').strip(); key=os.getenv('YOOKASSA_SECRET_KEY','').strip()
     if not shop or not key: raise RuntimeError('YOOKASSA_SHOP_ID / YOOKASSA_SECRET_KEY not configured')
     amount_rub=round(float(amount_rub),2)
@@ -242,6 +244,163 @@ def payment_webhook(payload:dict)->dict:
             threading.Thread(target=R.run_order,args=(order_number,),daemon=True).start()
       except Exception as ex: print('payment runner start failed:',ex,flush=True)
     return {'ok':True,'status':status}
+
+
+# --- OpenPay (dv-merchant) billing -----------------------------------------
+def _dv_conf() -> dict:
+    vals = {}
+    try:
+        with open('/etc/fabra/dv.env', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if line and '=' in line and not line.startswith('#'):
+                    k, v = line.split('=', 1)
+                    vals[k.strip()] = v.strip().strip('"\'')
+    except FileNotFoundError:
+        pass
+    def get(k, default=''):
+        return str(os.getenv(k) or vals.get(k) or default).strip()
+    return {'api_key': get('DV_API_KEY'), 'client_key': get('DV_CLIENT_KEY'),
+            'store_id': get('DV_STORE_ID'),
+            'merchant': get('DV_MERCHANT_API', 'https://openpay.click/api/v1/external')}
+
+
+def _ops_log(kind: str, order: str, status: str, amount: float, pay_url: str = '') -> None:
+    try:
+        body = {'project': 'fabra', 'kind': kind, 'order_id': order,
+                'status': status, 'amount': float(amount), 'pay_url': pay_url}
+        req = urllib.request.Request('https://openpay.click/ops/log/events',
+                                     data=_j(body).encode(),
+                                     headers={'Content-Type': 'application/json'}, method='POST')
+        with urllib.request.urlopen(req, timeout=8):
+            pass
+    except Exception:
+        pass  # ops log is observability only, never blocks a payment
+
+
+def create_openpay_payment(order_number: str, amount_rub: float, return_url: str,
+                           metadata: dict | None = None, description: str = '') -> dict:
+    conf = _dv_conf()
+    if not conf['api_key']:
+        raise RuntimeError('DV_API_KEY not configured (/etc/fabra/dv.env)')
+    amount_rub = round(float(amount_rub), 2)
+    if amount_rub <= 0 or amount_rub > 100000:
+        raise ValueError('invalid payment amount')
+    public = os.getenv('JOBLOCK_PUBLIC_URL', 'https://fabra.live').rstrip('/')
+    if not str(return_url).startswith(public + '/'):
+        raise ValueError('invalid payment return URL')
+    rate = float(os.getenv('JOBLOCK_PAYMENT_USD_RATE', '80') or 80)
+    amount_usd = round(amount_rub / rate, 2)
+    if amount_usd < 0.10:
+        raise ValueError('payment amount is below the 0.10 USD minimum')
+    body = {'amount': amount_usd, 'currency_code': 'USD',
+            'store_external_id': str(order_number)[:96]}
+    req = urllib.request.Request(conf['merchant'].rstrip('/') + '/wallet',
+                                 data=json.dumps(body).encode(),
+                                 headers={'X-Api-Key': conf['api_key'],
+                                          'Content-Type': 'application/json'}, method='POST')
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            result = json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(e.read().decode(errors='replace')[:1000])
+    data = result.get('data') or {}
+    wallet_id = str(data.get('id') or '')
+    pay_url = str(data.get('pay_url') or '')
+    if not wallet_id or not pay_url:
+        raise RuntimeError('OpenPay response has no wallet id / pay_url')
+    stored = {'metadata': metadata or {}, 'description': description,
+              'amount_usd': amount_usd, 'usd_rate': rate, 'store_external_id': body['store_external_id']}
+    c = db()
+    try:
+        with c.cursor() as cur:
+            cur.execute('INSERT INTO payments(payment_id,order_number,provider,amount_rub,status,confirmation_url,provider_json) VALUES(%s,%s,%s,%s,%s,%s,%s)',
+                        (wallet_id, order_number, 'openpay', amount_rub, 'pending', pay_url, _j(stored)))
+    finally:
+        c.close()
+    _ops_log('checkout', order_number, 'pending', amount_usd, pay_url)
+    return {'ok': True, 'provider': 'openpay', 'payment_id': wallet_id,
+            'status': 'pending', 'confirmation_url': pay_url, 'amount_usd': amount_usd}
+
+
+def openpay_webhook(raw: bytes, signature: str) -> dict:
+    conf = _dv_conf()
+    if not conf['client_key'] or not signature:
+        return {'ok': False, 'error': 'signature verification failed'}
+    if not hmac.compare_digest(str(signature).strip(), hmac.new(conf['client_key'].encode(), raw, hashlib.sha256).hexdigest()):
+        return {'ok': False, 'error': 'signature verification failed'}
+    try:
+        payload = json.loads(raw.decode('utf-8'))
+    except Exception:
+        return {'ok': False, 'error': 'invalid webhook payload'}
+    external = str(payload.get('store_external_id') or '')
+    amount_usd = float(payload.get('amount') or 0)
+    if payload.get('sandbox') or external.startswith('sandbox-'):
+        _ops_log('sandbox', external, 'sandbox', amount_usd)
+        return {'ok': True, 'status': 'sandbox', 'response': 'OK'}
+    if str(payload.get('type') or '') != 'PaymentReceived' or str(payload.get('status') or '') != 'paid':
+        return {'ok': True, 'status': 'ignored', 'response': 'OK'}
+    c = db()
+    try:
+        with c.cursor() as cur:
+            cur.execute("SELECT * FROM payments WHERE order_number=%s AND provider='openpay' ORDER BY id DESC LIMIT 1", (external,))
+            row = cur.fetchone()
+    finally:
+        c.close()
+    if not row:
+        return {'ok': False, 'error': 'unknown payment'}
+    if str(row.get('status') or '') == 'succeeded':
+        return {'ok': True, 'status': 'succeeded', 'response': 'OK'}  # idempotent
+    stored = _d(row.get('provider_json'), {})
+    expected = round(float(row.get('amount_rub') or 0) / float(stored.get('usd_rate') or 80), 2)
+    if abs(amount_usd - expected) > 0.02:
+        return {'ok': False, 'error': 'payment amount mismatch'}
+    pid = str(row.get('payment_id') or '')
+    c = db()
+    try:
+        with c.cursor() as cur:
+            cur.execute('UPDATE payments SET status=%s,provider_json=%s WHERE payment_id=%s',
+                        ('succeeded', _j({**stored, 'webhook': payload}), pid))
+    finally:
+        c.close()
+    meta = stored.get('metadata') or {}
+    if str(meta.get('kind') or '') == 'wallet_topup':
+        import wallet as W
+        uid = str(meta.get('user_id') or '')
+        if uid:
+            W.adjust(uid, float(row.get('amount_rub') or 0), 'topup',
+                     f'{pid}:wallet_topup', payment_id=pid, note='Top-up via OpenPay')
+    else:
+        order_number = str(row.get('order_number') or '')
+        c = db()
+        try:
+            with c.cursor() as cur:
+                cur.execute("INSERT IGNORE INTO financial_ledger(entry_key,order_number,kind,amount_rub,note) VALUES(%s,%s,'payment',%s,%s)",
+                            (f'{order_number}:payment', order_number, float(row.get('amount_rub') or 0), _j({'payment_id': pid})))
+                cur.execute("UPDATE orders SET status=CASE WHEN status='awaiting_payment' THEN 'paid' ELSE status END, paid_at=COALESCE(paid_at,NOW()) WHERE number=%s", (order_number,))
+                cur.execute('SELECT job FROM orders WHERE number=%s', (order_number,))
+                o = cur.fetchone() or {}
+            event('payment_success', {'order_number': order_number,
+                                      'agent_slug': o.get('job') or '', 'value_rub': float(row.get('amount_rub') or 0)})
+        finally:
+            c.close()
+        try:
+            import engine as E, runner as R, threading
+            ag = E.find_agent(o.get('job') or '')
+            if ag:
+                c = db()
+                try:
+                    with c.cursor() as cur:
+                        cur.execute('UPDATE orders SET status=%s WHERE number=%s', ('starting', order_number))
+                finally:
+                    c.close()
+                if o.get('job') != 'presentation-maker':
+                    threading.Thread(target=R.run_order, args=(order_number,), daemon=True).start()
+        except Exception as ex:
+            print('openpay runner start failed:', ex, flush=True)
+    _ops_log('paid', external, 'paid', amount_usd)
+    return {'ok': True, 'status': 'succeeded', 'response': 'OK'}
+
 
 def export_direct_xlsx(slug:str,path:str)->str:
     from openpyxl import Workbook

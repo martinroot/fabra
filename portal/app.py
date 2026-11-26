@@ -2783,6 +2783,14 @@ async def payment_yookassa_webhook(req: Request):
     error=str(result.get('error') or '')
     return JSONResponse(result,503 if ('verification failed' in error or 'credit failed' in error) else 400)
 
+@app.post('/api/payments/openpay/webhook')
+async def payment_openpay_webhook(req: Request):
+    import commerce as M
+    result=M.openpay_webhook(await req.body(), req.headers.get('X-Signature',''))
+    if result.get('ok'):return Response('OK',media_type='text/plain')
+    error=str(result.get('error') or '')
+    return JSONResponse(result,403 if 'signature' in error else 400)
+
 
 
 # Public music maker (anonymous preview/song flow) ----------------------------
