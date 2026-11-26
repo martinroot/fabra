@@ -1,0 +1,20 @@
+[Unit]
+Description=JobLock isolated agent worker (%i)
+After=network-online.target mariadb.service joblock-dev-portal.service
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+EnvironmentFile=/etc/joblock-dev.env
+WorkingDirectory=__BASE__/srv/portal
+ExecStart=__BASE__/.venv/bin/python __BASE__/srv/portal/worker.py --agent %i --poll 0.5
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ReadWritePaths=__BASE__/data
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=JobLock isolated keeper every minute
+
+[Timer]
+OnBootSec=20
+OnUnitActiveSec=60
+Persistent=true
+Unit=joblock-dev-keeper.service
+
+[Install]
+WantedBy=timers.target

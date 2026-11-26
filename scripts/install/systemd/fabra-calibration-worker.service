@@ -1,0 +1,25 @@
+[Unit]
+Description=Fabra interactive agent calibration worker
+After=network-online.target mariadb.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+EnvironmentFile=/etc/joblock-dev.env
+WorkingDirectory=/var/www/fabra/srv/portal
+ExecStart=/var/www/fabra/.venv/bin/python calibration.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/www/fabra/data
+TasksMax=50
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

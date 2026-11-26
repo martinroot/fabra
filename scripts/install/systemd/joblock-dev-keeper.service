@@ -1,0 +1,10 @@
+[Unit]
+Description=JobLock isolated worker keeper
+After=network-online.target mariadb.service
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=/etc/joblock-dev.env
+WorkingDirectory=__BASE__/srv/portal
+ExecStart=__BASE__/.venv/bin/python __BASE__/srv/portal/keeper.py

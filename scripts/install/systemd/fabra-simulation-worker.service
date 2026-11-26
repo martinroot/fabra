@@ -1,0 +1,25 @@
+[Unit]
+Description=Fabra isolated market project simulation worker
+After=network-online.target mariadb.service fabra-portal.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+EnvironmentFile=/etc/fabra.env
+WorkingDirectory=/var/www/fabra/srv/portal
+ExecStart=/var/www/fabra/.venv/bin/python simulation_worker.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/www/fabra/data
+TasksMax=50
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target
